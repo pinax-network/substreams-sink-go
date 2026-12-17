@@ -484,46 +484,38 @@ func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 			backOff.Reset()
 		}
 
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// We must assume that receiving an `io.EOF` means the stop block was reached. This is because
-				// on network that can skips block number, it's possible that we requested to stop on a block
-				// number that is no in the chain meaning we will receive `io.EOF` but the last seen block before
-				// it is not our block number, we must have confidence in the Substreams provider to respect the
-				// protocol
-				return activeCursor, nil
-			}
+		if err == nil {
+			return activeCursor, nil
+		}
 
-			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
-				s.logger.Debug("substreams encountered an error but we are currently terminating, ignoring it", zap.Error(err))
-				return activeCursor, ctxErr
-			}
+		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
+			s.logger.Debug("substreams encountered an error but we are currently terminating, ignoring it", zap.Error(err))
+			return activeCursor, ctxErr
+		}
 
-			// Retryable or not, we increment the error counter in all those cases
-			SubstreamsErrorCount.Inc()
+		// Retryable or not, we increment the error counter in all those cases
+		SubstreamsErrorCount.Inc()
 
-			var retryableError *derr.RetryableError
-			if errors.As(err, &retryableError) {
-				s.logger.Error("substreams encountered a retryable error", zap.Error(retryableError.Unwrap()))
-				if s.unhandledMessage {
-					activeCursor = s.rewind(cursor)
-				}
+		var retryableError *derr.RetryableError
+		if !errors.As(err, &retryableError) {
+			return activeCursor, err
+		}
 
-				sleepFor := backOff.NextBackOff()
-				if sleepFor == backoff.Stop {
-					return activeCursor, fmt.Errorf("%w: %w", ErrBackOffExpired, retryableError.Unwrap())
-				}
+		s.logger.Error("substreams encountered a retryable error", zap.Error(retryableError.Unwrap()))
+		if s.unhandledMessage {
+			activeCursor = s.rewind(cursor)
+		}
 
-				s.logger.Info("sleeping before re-connecting", zap.Duration("sleep", sleepFor))
-				select {
-				case <-time.After(sleepFor):
-				case <-ctx.Done():
-					return activeCursor, ctx.Err()
-				}
-			} else {
-				// Let's not wrap the error, it's not retryable to user will see directly his own error
-				return activeCursor, err
-			}
+		sleepFor := backOff.NextBackOff()
+		if sleepFor == backoff.Stop {
+			return activeCursor, fmt.Errorf("%w: %w", ErrBackOffExpired, retryableError.Unwrap())
+		}
+
+		s.logger.Info("sleeping before re-connecting", zap.Duration("sleep", sleepFor))
+		select {
+		case <-time.After(sleepFor):
+		case <-ctx.Done():
+			return activeCursor, ctx.Err()
 		}
 	}
 }
@@ -560,7 +552,10 @@ func (s *Sinker) doRequest(
 	s.logger.Debug("launching substreams request", zap.Int64("start_block", req.StartBlockNum), zap.Stringer("cursor", activeCursor))
 	receivedMessage := false
 
-	stream, err := ssClient.Blocks(ctx, req, callOpts...)
+	// A handler error or idle timeout can end this attempt while the server is still streaming.
+	rpcCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := ssClient.Blocks(rpcCtx, req, callOpts...)
 	if err != nil {
 		return activeCursor, receivedMessage, retryable(fmt.Errorf("call sf.substreams.rpc.v2.Stream/Blocks: %w", err))
 	}
@@ -572,8 +567,10 @@ func (s *Sinker) doRequest(
 
 		resp, err := receiveWithTimeout(stream, s.idleTimeout)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return activeCursor, receivedMessage, err
+			// Only EOF from Recv marks a completed range. Block numbers can skip the stop
+			// height, and a handler can independently return an error wrapping io.EOF.
+			if err == io.EOF {
+				return activeCursor, receivedMessage, nil
 			}
 
 			if dgrpcError := dgrpc.AsGRPCError(err); dgrpcError != nil {
