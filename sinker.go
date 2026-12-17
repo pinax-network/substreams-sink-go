@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -78,6 +79,12 @@ type Sinker struct {
 	lastHandledCursor *Cursor
 	// unhandledMessage is true while a received message is being handled, and stays true if that failed.
 	unhandledMessage bool
+	drainTimeout     time.Duration
+
+	// runDone is closed when Run returns, runErr must only be read after that
+	runStarted atomic.Bool
+	runDone    chan struct{}
+	runErr     error
 }
 
 func New(
@@ -106,6 +113,8 @@ func New(
 		agent:            defaultAgent,
 		backOff:          bo,
 		stats:            newStats(logger),
+		drainTimeout:     undoBufferDrainTimeout,
+		runDone:          make(chan struct{}),
 		logger:           logger,
 		tracer:           tracer,
 	}
@@ -208,7 +217,36 @@ func (s *Sinker) LinearHandoffBlock() uint64 {
 	return s.linearHandoffBlock
 }
 
+// AwaitRun waits for [Sinker.Run] to return, or for ctx to be done, then returns the error Run ended with, if any.
+// It returns right away if Run was not started.
+//
+// Stopping the sinker terminates it right away, while Run still has to drain the undo buffer and call the completion
+// handler. A process must wait here before it exits, or it cuts that work short. A failure at that point comes too
+// late to be the termination error of the sinker ([shutter.Shutter.Err]), so it is only reported here.
+func (s *Sinker) AwaitRun(ctx context.Context) error {
+	if !s.runStarted.Load() {
+		return nil
+	}
+
+	select {
+	case <-s.runDone:
+		return s.runErr
+	case <-ctx.Done():
+		return fmt.Errorf("sinker run did not return in time: %w", ctx.Err())
+	}
+}
+
+// endRun shuts the sinker down with err and keeps it for [Sinker.AwaitRun].
+func (s *Sinker) endRun(err error) {
+	s.runErr = err
+	s.Shutdown(err)
+}
+
+// Run streams until the stop block is reached, ctx is canceled or an error occurs. It must be called only once.
 func (s *Sinker) Run(ctx context.Context, cursor *Cursor, handler SinkerHandler) {
+	s.runStarted.Store(true)
+	defer close(s.runDone)
+
 	s.OnTerminating(func(_ error) {
 		s.logger.Info("sinker terminating")
 		s.stats.Close()
@@ -236,11 +274,12 @@ func (s *Sinker) Run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 
 	callCompletion := false
 	completionCursor := lastCursor
+	var stopErr error
 	if err == nil {
 		s.logger.Info("substreams ended correctly, reached your stop block", zap.Stringer("last_block_seen", lastCursor.Block()))
 		callCompletion = true
 	} else if ctx.Err() == context.Canceled {
-		callCompletion = s.settleOnStop(ctx, handler)
+		callCompletion, stopErr = s.settleOnStop(ctx, handler)
 		// Not the cursor of the stream: it covers blocks the handler never got if some are left in the undo buffer
 		completionCursor = s.lastHandledCursor
 		s.logger.Info("substreams stopped before reaching your stop block",
@@ -254,62 +293,89 @@ func (s *Sinker) Run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 			s.logger.Info("substreams handler has completion callback defined, calling it")
 
 			if err := v.HandleBlockRangeCompletion(ctx, completionCursor); err != nil {
-				s.Shutdown(fmt.Errorf("sinker completion handler error: %w", err))
+				s.endRun(errors.Join(stopErr, fmt.Errorf("sinker completion handler error: %w", err)))
 				return
 			}
 		}
 	}
 
 	// If the context is canceled and we are here, it we have stop running without any other error, so Shutdown without error,
-	// we are not the cause of the error. We still shutdown so Sinker last stats is still printed.
+	// we are not the cause of the error. We still shutdown so Sinker last stats is still printed. What failed after the
+	// stop is a genuine error on the other hand.
 	shutdownErr := err
 	if ctx.Err() == context.Canceled {
-		shutdownErr = nil
+		shutdownErr = stopErr
 	}
 
-	s.Shutdown(shutdownErr)
+	s.endRun(shutdownErr)
 }
 
-// settleOnStop is called once the stream is stopped. It drains the undo buffer if configured to, then reports
-// whether the handler is at a block boundary, so that what it holds can be saved with [Sinker.lastHandledCursor].
-func (s *Sinker) settleOnStop(ctx context.Context, handler SinkerHandler) bool {
+// settleOnStop is called once the stream is stopped. It drains the undo buffer if configured to, and returns the error
+// of that. It also reports whether the handler is at a block boundary, so that what it holds can be saved with
+// [Sinker.lastHandledCursor].
+func (s *Sinker) settleOnStop(ctx context.Context, handler SinkerHandler) (atBlockBoundary bool, err error) {
 	if !s.unhandledMessage && s.drainBufferOnStop && s.buffer != nil {
-		if err := s.drainBuffer(ctx, handler); err != nil {
-			s.logger.Warn("unable to drain undo buffer", zap.Error(err))
+		if err = s.drainBuffer(ctx, handler); err != nil {
+			err = fmt.Errorf("drain undo buffer: %w", err)
+			s.logger.Error("unable to drain undo buffer", zap.Error(err))
 		}
 	}
 
 	if s.unhandledMessage {
 		s.logger.Warn("stopped while a message was being handled, not calling completion callback", zap.Stringer("last_block_handled", s.lastHandledCursor.Block()))
-		return false
+		return false, err
 	}
 
-	return true
+	return true, err
 }
 
 // drainBuffer gives the blocks left in the undo buffer to the handler. The context of the stream is canceled by
 // then, so the handler gets its own.
 func (s *Sinker) drainBuffer(ctx context.Context, handler SinkerHandler) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoBufferDrainTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.drainTimeout)
 	defer cancel()
 
 	blocks := s.buffer.Drain()
 	s.logger.Info("draining undo buffer", zap.Int("block_count", len(blocks)))
 
-	s.unhandledMessage = true
 	for _, block := range blocks {
 		// The stream goes past the stop block to confirm the last ones, see `adjustedEndBlock`
 		if s.blockRange != nil && s.blockRange.EndBlock() != nil && block.Clock.Number >= *s.blockRange.EndBlock() {
 			break
 		}
 
+		// The handler might never look at its context. The blocks it accepted so far can still be saved.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("stopped before block %s: %w", blockToRef(block), err)
+		}
+
+		s.unhandledMessage = true
 		if err := s.handleBlockScopedData(ctx, block, handler); err != nil {
 			return err
 		}
+		s.unhandledMessage = false
 	}
-	s.unhandledMessage = false
 
 	return nil
+}
+
+// rewind gets ready to stream again from the last block or undo signal the handler accepted, after it rejected one
+// with a retryable error, and returns the cursor to resume from. The cursor of the stream is past what was rejected,
+// resuming from it would skip that for good. startCursor is the cursor Run was called with.
+func (s *Sinker) rewind(startCursor *Cursor) *Cursor {
+	if s.buffer != nil {
+		var lastEmittedBlock bstream.BlockRef
+		if s.lastHandledCursor != startCursor {
+			lastEmittedBlock = s.lastHandledCursor.Block()
+		}
+		s.buffer.Reset(lastEmittedBlock)
+	}
+
+	// By returning a retryable error, the handler told that it kept nothing of what it rejected
+	s.unhandledMessage = false
+
+	s.logger.Info("handler rejected a message, streaming again from the last one it accepted", zap.Stringer("last_block_handled", s.lastHandledCursor.Block()))
+	return s.lastHandledCursor
 }
 
 // handleBlockScopedData gives a block that is out of the undo buffer, if there is one, to the handler.
@@ -409,10 +475,12 @@ func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 		}
 
 		var receivedMessage bool
+		handledBefore := s.lastHandledCursor
 		activeCursor, receivedMessage, err = s.doRequest(streamCtx, activeCursor, req, ssClient, callOpts, handler)
 
-		// If we received at least one message, we must reset the backoff
-		if receivedMessage {
+		// If we received at least one message, we must reset the backoff. Not if the handler keeps rejecting the same
+		// one though: it is received each time, so we would retry at full speed and forever.
+		if receivedMessage && (!s.unhandledMessage || s.lastHandledCursor != handledBefore) {
 			backOff.Reset()
 		}
 
@@ -437,6 +505,9 @@ func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 			var retryableError *derr.RetryableError
 			if errors.As(err, &retryableError) {
 				s.logger.Error("substreams encountered a retryable error", zap.Error(retryableError.Unwrap()))
+				if s.unhandledMessage {
+					activeCursor = s.rewind(cursor)
+				}
 
 				sleepFor := backOff.NextBackOff()
 				if sleepFor == backoff.Stop {

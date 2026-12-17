@@ -42,8 +42,8 @@ type SinkerHandler interface {
 	//
 	// Your handler must return an error value that can be nil or non-nil. If non-nil, the error is assumed to be a fatal
 	// error and the [Sinker] will not retry it. If the error is retryable, wrap it in `derr.NewRetryableError(err)` to notify
-	// the [Sinker] that it should retry from last valid cursor. It's your responsibility to ensure no data was persisted prior the
-	// the error.
+	// the [Sinker] that it should retry from the last block or undo signal your handler accepted: it then receives the one it
+	// rejected again. It's your responsibility to ensure nothing of it was persisted, or kept in memory, prior the error.
 	/**/ HandleBlockScopedData(ctx context.Context, data *pbsubstreamsrpc.BlockScopedData, isLive *bool, cursor *Cursor) error
 
 	// HandleBlockUndoSignal defines the callback that will handle Substreams `BlockUndoSignal` messages.

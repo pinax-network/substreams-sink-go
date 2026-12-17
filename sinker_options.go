@@ -37,7 +37,8 @@ func WithBlockDataBuffer(bufferSize int) Option {
 //
 // The drained blocks have not been confirmed by enough blocks. If one of them is forked out while the sinker is
 // down, the next run receives an undo signal for a block it did not emit itself: the undo buffer cannot revert it
-// and only logs a warning. Use this only if your sink tolerates up to a buffer's worth of forked blocks in that case.
+// and only logs a warning. [Sinker.AwaitRun] returns the error if the handler rejects a drained block, or if it takes
+// more than 10s to handle them. Use this only if your sink tolerates up to a buffer's worth of forked blocks in that case.
 func WithDrainUndoBufferOnStop() Option {
 	return func(s *Sinker) {
 		s.drainBufferOnStop = true

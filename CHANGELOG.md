@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * When the sinker is stopped, `HandleBlockRangeCompletion` now receives the cursor of the last block the handler accepted. It was the cursor of the last block received, which covers blocks still in the undo buffer: saving it would have skipped them. The callback is not called anymore if the stop interrupted the handler in the middle of a message.
 
+* Add `Sinker.AwaitRun` to wait for `Run` to return and get the error it ended with, including what failed after the sinker was stopped.
+
+* When the handler rejects a block or an undo signal with a retryable error, the stream now restarts right before it. It restarted after the last block received, so the handler never got what it had rejected.
+
 * Stopping the sinker while it waits before a re-connection does not wait for the end of the back off anymore.
 
 ## v0.5.2

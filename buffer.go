@@ -83,6 +83,13 @@ func (b *blockDataBuffer) HandleBlockScopedData(blockData *pbsubstreamsrpc.Block
 	return finalBlocks, nil
 }
 
+// Reset drops the blocks held, for when the stream starts again right after lastEmittedBlock. It is nil if no
+// block was emitted yet.
+func (b *blockDataBuffer) Reset(lastEmittedBlock bstream.BlockRef) {
+	b.dataEmptyAt = 0
+	b.lastEmittedBlock = lastEmittedBlock
+}
+
 // Drain empties the buffer and returns the blocks it still held, oldest first. They count as
 // emitted from now on, so a later undo of one of them is an error.
 func (b *blockDataBuffer) Drain() []*pbsubstreamsrpc.BlockScopedData {

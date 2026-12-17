@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/streamingfast/bstream"
+	"github.com/streamingfast/derr"
 	"github.com/streamingfast/dmetrics"
 	"github.com/streamingfast/substreams/client"
 	pbsubstreamsrpc "github.com/streamingfast/substreams/pb/sf/substreams/rpc/v2"
@@ -104,6 +106,80 @@ func TestSinker_StopFailsToDrain(t *testing.T) {
 
 	assert.Equal(t, []uint64{1, 2, 3}, run.handler.blocks)
 	assert.Empty(t, run.handler.completions, "the handler may hold part of block 4")
+	assert.ErrorContains(t, run.sinker.AwaitRun(context.Background()), "refused")
+}
+
+func TestSinker_StopReportsWhatFailsAfterTheShutdown(t *testing.T) {
+	// On a signal, an application shuts the sinker down by itself. Its termination error is set by then.
+	refuse := func(refused uint64) func(context.Context, uint64) error {
+		return func(_ context.Context, num uint64) error {
+			if num == refused {
+				return errors.New("refused")
+			}
+			return nil
+		}
+	}
+
+	tests := []struct {
+		name      string
+		test      stopTest
+		expectErr string
+	}{
+		{"drained block", stopTest{messages: blocks(1, 5), onBlock: refuse(4)}, "refused"},
+		{"completion", stopTest{messages: blocks(1, 5), completionErr: errors.New("not saved")}, "not saved"},
+		{"nothing", stopTest{messages: blocks(1, 5)}, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			run := startStopTest(t, test.test, WithBlockDataBuffer(3), WithDrainUndoBufferOnStop())
+			run.waitForMessages()
+			run.cancel()
+			run.sinker.Shutdown(nil)
+
+			err := run.sinker.AwaitRun(context.Background())
+			assert.NoError(t, run.sinker.Err())
+			if test.expectErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, test.expectErr)
+			}
+		})
+	}
+}
+
+func TestSinker_StopDrainsWithinItsTimeout(t *testing.T) {
+	// The handler does not look at its context, and is still on block 4 when the time is up
+	run := startStopTest(t, stopTest{messages: blocks(1, 5), onBlock: func(ctx context.Context, num uint64) error {
+		if num == 4 {
+			<-ctx.Done()
+		}
+		return nil
+	}}, WithBlockDataBuffer(3), WithDrainUndoBufferOnStop(), func(s *Sinker) { s.drainTimeout = 50 * time.Millisecond })
+	run.stop()
+
+	assert.Equal(t, []uint64{1, 2, 3, 4}, run.handler.blocks, "block 5 must not be given to the handler")
+	assert.Equal(t, []uint64{4}, run.handler.completions, "what it accepted can be saved")
+	assert.ErrorIs(t, run.sinker.AwaitRun(context.Background()), context.DeadlineExceeded)
+}
+
+func TestSinker_AwaitRun(t *testing.T) {
+	handling, release := make(chan struct{}), make(chan struct{})
+	run := startStopTest(t, stopTest{messages: blocks(1, 1), onBlock: func(context.Context, uint64) error {
+		close(handling)
+		<-release
+		return nil
+	}})
+	<-handling
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, run.sinker.AwaitRun(ctx), context.Canceled, "Run has not returned")
+
+	close(release)
+	run.stop()
+	assert.NoError(t, run.sinker.AwaitRun(context.Background()))
+
+	assert.NoError(t, (&Sinker{}).AwaitRun(context.Background()), "Run not started")
 }
 
 func TestSinker_StopBlockReachedDoesNotDrain(t *testing.T) {
@@ -131,13 +207,108 @@ func TestSinker_StopDuringReconnectBackOff(t *testing.T) {
 	assert.Equal(t, []uint64{5}, run.handler.completions)
 }
 
+func TestSinker_RetriesABlockTheHandlerRejected(t *testing.T) {
+	tests := []struct {
+		name              string
+		options           []Option
+		rejected          uint64
+		resent            uint64 // last block sent by the second session, 0 for none
+		expectResumeFrom  uint64
+		expectBlocks      []uint64
+		expectCompletions []uint64
+	}{
+		// Receiving block 5 takes block 2 out of the buffer, which holds blocks 3 to 5 when it is rejected
+		{"stopped as the second session starts", []Option{WithBlockDataBuffer(3), WithDrainUndoBufferOnStop()}, 2, 0, 1, []uint64{1}, []uint64{1}},
+		{"stopped as the second session starts, no drain", []Option{WithBlockDataBuffer(3)}, 2, 0, 1, []uint64{1}, []uint64{1}},
+		{"stopped once blocks are sent again", []Option{WithBlockDataBuffer(3), WithDrainUndoBufferOnStop()}, 2, 5, 1, []uint64{1, 2, 3, 4, 5}, []uint64{5}},
+		{"stopped once blocks are sent again, no drain", []Option{WithBlockDataBuffer(3)}, 2, 5, 1, []uint64{1, 2}, []uint64{2}},
+		{"first block", []Option{WithBlockDataBuffer(3), WithDrainUndoBufferOnStop()}, 1, 4, 0, []uint64{1, 2, 3, 4}, []uint64{4}},
+		{"no undo buffer", nil, 3, 5, 2, []uint64{1, 2, 3, 4, 5}, []uint64{5}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resumedFrom := make(chan uint64, 1)
+			rejected := false
+			run := startStopTest(t, stopTest{
+				messages: blocks(1, 5),
+				reconnected: func(from uint64) []*pbsubstreamsrpc.Response {
+					resumedFrom <- from
+					return blocks(from+1, test.resent)
+				},
+				onBlock: func(_ context.Context, num uint64) error {
+					if num == test.rejected && !rejected {
+						rejected = true
+						return derr.NewRetryableError(errors.New("try again"))
+					}
+					return nil
+				},
+			}, append(test.options, WithRetryBackOff(backoff.NewConstantBackOff(time.Millisecond)))...)
+			run.stop()
+
+			assert.Equal(t, test.expectResumeFrom, <-resumedFrom)
+			assert.Equal(t, test.expectBlocks, run.handler.blocks)
+			assert.Equal(t, test.expectCompletions, run.handler.completions)
+		})
+	}
+}
+
+func TestSinker_ForkAfterARejectedBlock(t *testing.T) {
+	// Block 2 left the buffer but was rejected, and is forked out by the time the stream restarts: there is nothing to
+	// revert, the undo must not be taken for one of a block already given to the handler.
+	rejected := false
+	run := startStopTest(t, stopTest{
+		messages: blocks(1, 5),
+		reconnected: func(uint64) []*pbsubstreamsrpc.Response {
+			return append([]*pbsubstreamsrpc.Response{undoTo(1)}, blocks(2, 5)...)
+		},
+		onBlock: func(_ context.Context, num uint64) error {
+			if num == 2 && !rejected {
+				rejected = true
+				return derr.NewRetryableError(errors.New("try again"))
+			}
+			return nil
+		},
+	}, WithBlockDataBuffer(3), WithRetryBackOff(backoff.NewConstantBackOff(time.Millisecond)))
+	run.stop()
+
+	assert.Equal(t, []uint64{1, 2}, run.handler.blocks)
+	assert.NoError(t, run.sinker.AwaitRun(context.Background()))
+}
+
+func TestSinker_GivesUpOnABlockAlwaysRejected(t *testing.T) {
+	attempts := 0
+	run := startStopTest(t, stopTest{
+		messages:    blocks(1, 5),
+		reconnected: func(from uint64) []*pbsubstreamsrpc.Response { return blocks(from+1, 5) },
+		onBlock: func(_ context.Context, num uint64) error {
+			if num == 3 {
+				attempts++
+				return derr.NewRetryableError(errors.New("try again"))
+			}
+			return nil
+		},
+	}, WithRetryBackOff(backoff.NewConstantBackOff(time.Millisecond)))
+	run.wait()
+
+	assert.Equal(t, []uint64{1, 2}, run.handler.blocks)
+	// The first rejection comes with blocks 1 and 2 accepted, which resets the count of 15 retries
+	assert.Equal(t, 16, attempts)
+	assert.ErrorIs(t, run.sinker.AwaitRun(context.Background()), ErrBackOffExpired)
+	assert.Empty(t, run.handler.completions)
+}
+
 type stopTest struct {
 	// messages are sent as soon as the stream starts. It then stays open, unless end or fail is set.
 	messages []*pbsubstreamsrpc.Response
 	end      bool
 	fail     bool
+	// reconnected, if set, is called with the block to resume from when the sinker reconnects, and returns the
+	// messages to send instead.
+	reconnected func(from uint64) []*pbsubstreamsrpc.Response
 	// onBlock is called for each block given to the handler, which accepts it if it returns nil.
-	onBlock func(ctx context.Context, num uint64) error
+	onBlock       func(ctx context.Context, num uint64) error
+	completionErr error
 }
 
 type stopTestRun struct {
@@ -175,7 +346,7 @@ func startStopTest(t *testing.T, test stopTest, opts ...Option) *stopTestRun {
 	run := &stopTestRun{
 		t:        t,
 		sinker:   sinker,
-		handler:  &recordingHandler{onBlock: test.onBlock},
+		handler:  &recordingHandler{onBlock: test.onBlock, completionErr: test.completionErr},
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		progress: progressMessageCount(),
@@ -191,10 +362,16 @@ func startStopTest(t *testing.T, test stopTest, opts ...Option) *stopTestRun {
 func (r *stopTestRun) stop() {
 	r.t.Helper()
 
-	// Messages are handled one at a time and the server sends a progress message last
-	require.Eventually(r.t, func() bool { return progressMessageCount() > r.progress }, time.Minute, time.Millisecond)
+	r.waitForMessages()
 	r.cancel()
 	r.wait()
+}
+
+func (r *stopTestRun) waitForMessages() {
+	r.t.Helper()
+
+	// Messages are handled one at a time and the server sends a progress message last
+	require.Eventually(r.t, func() bool { return progressMessageCount() > r.progress }, time.Minute, time.Millisecond)
 }
 
 func (r *stopTestRun) wait() {
@@ -212,12 +389,18 @@ func progressMessageCount() uint64 {
 }
 
 type stopTestServer struct {
-	test stopTest
+	test     stopTest
+	sessions atomic.Int32
 }
 
-func (s *stopTestServer) Blocks(_ *pbsubstreamsrpc.Request, stream grpc.ServerStreamingServer[pbsubstreamsrpc.Response]) error {
+func (s *stopTestServer) Blocks(request *pbsubstreamsrpc.Request, stream grpc.ServerStreamingServer[pbsubstreamsrpc.Response]) error {
+	messages := s.test.messages
+	if s.sessions.Add(1) > 1 && s.test.reconnected != nil {
+		messages = s.test.reconnected(MustNewCursor(request.StartCursor).Block().Num())
+	}
+
 	progress := &pbsubstreamsrpc.Response{Message: &pbsubstreamsrpc.Response_Progress{Progress: &pbsubstreamsrpc.ModulesProgress{}}}
-	for _, message := range append(s.test.messages, progress) {
+	for _, message := range append(messages, progress) {
 		if err := stream.Send(message); err != nil {
 			return err
 		}
@@ -234,7 +417,8 @@ func (s *stopTestServer) Blocks(_ *pbsubstreamsrpc.Request, stream grpc.ServerSt
 }
 
 type recordingHandler struct {
-	onBlock func(ctx context.Context, num uint64) error
+	onBlock       func(ctx context.Context, num uint64) error
+	completionErr error
 
 	blocks      []uint64
 	contextErrs []error
@@ -262,7 +446,7 @@ func (h *recordingHandler) HandleBlockUndoSignal(context.Context, *pbsubstreamsr
 
 func (h *recordingHandler) HandleBlockRangeCompletion(_ context.Context, cursor *Cursor) error {
 	h.completions = append(h.completions, cursor.Block().Num())
-	return nil
+	return h.completionErr
 }
 
 func blocks(from, to uint64) (out []*pbsubstreamsrpc.Response) {
