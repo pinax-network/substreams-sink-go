@@ -67,15 +67,18 @@ type SinkerHandler interface {
 // callback will be invoked when the sinker is done processing the requested range. This is useful to implement
 // a checkpointing mechanism where when the range has correctly fully processed, you can do something meaningful.
 type SinkerCompletionHandler interface {
-	// HandleBlockRangeCompletion is called when the sinker is done processing the requested range, only when
-	// the stream has correctly reached its end block. If the sinker is configured to stream live, this callback
-	// will never be called.
+	// HandleBlockRangeCompletion is called when the sinker is done processing the requested range, either because
+	// the stream has correctly reached its end block or because the sinker was stopped (the context given to
+	// [Sinker.Run] was canceled).
 	//
-	// If the sinker terminates with an error, this callback will not be called.
+	// If the sinker terminates with an error, this callback will not be called. It is not called either if the stop
+	// interrupted the handler in the middle of a message: what the handler holds might then be part of a block.
 	//
 	// The handler receives the following arguments:
-	// - `ctx` is the context runtime, your handler should be minimal, so normally you shouldn't use this.
-	// - `cursor` is the cursor at the given block, this cursor should be saved regularly as a checkpoint in case the process is interrupted.
+	// - `ctx` is the context runtime. It is already canceled when the sinker was stopped: derive a new one, with a
+	//   timeout, for anything that must still be written.
+	// - `cursor` is the cursor to save as a checkpoint. When the sinker was stopped, it is the cursor of the last block
+	//   or undo signal your handler accepted, blocks still held in the undo buffer are not covered by it.
 	HandleBlockRangeCompletion(ctx context.Context, cursor *Cursor) error
 }
 

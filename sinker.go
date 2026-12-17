@@ -29,6 +29,10 @@ import (
 
 const defaultAgent = "substreams-sink/go-generic"
 
+// undoBufferDrainTimeout bounds the handling of the blocks drained from the undo buffer on stop,
+// see [WithDrainUndoBufferOnStop].
+const undoBufferDrainTimeout = 10 * time.Second
+
 // IgnoreOutputModuleType can be used instead of the expected output module type
 // when you want to validate this yourself, for example if you accept multiple
 // output type(s).
@@ -53,20 +57,27 @@ type Sinker struct {
 	tracer           logging.Tracer
 
 	// Options
-	backOff         backoff.BackOff
-	buffer          *blockDataBuffer
-	blockRange      *bstream.Range
-	infiniteRetry   bool
-	finalBlocksOnly bool
-	livenessChecker LivenessChecker
-	extraHeaders    []string
-	agent           string
-	idleTimeout     time.Duration
+	backOff           backoff.BackOff
+	buffer            *blockDataBuffer
+	drainBufferOnStop bool
+	blockRange        *bstream.Range
+	infiniteRetry     bool
+	finalBlocksOnly   bool
+	livenessChecker   LivenessChecker
+	extraHeaders      []string
+	agent             string
+	idleTimeout       time.Duration
 
 	// State
 	stats                   *Stats
 	requestActiveStartBlock uint64
 	linearHandoffBlock      uint64
+
+	// lastHandledCursor is the cursor of the last block or undo signal the handler accepted. With an
+	// undo buffer, the cursor of the stream (the last block received) is ahead of it.
+	lastHandledCursor *Cursor
+	// unhandledMessage is true while a received message is being handled, and stays true if that failed.
+	unhandledMessage bool
 }
 
 func New(
@@ -116,6 +127,7 @@ func New(
 		zap.String("output_module_hash", s.outputModuleHash),
 		zap.Stringer("client_config", (*substramsClientStringer)(s.clientConfig)),
 		zap.Stringer("buffer", s.buffer),
+		zap.Bool("drain_buffer_on_stop", s.drainBufferOnStop),
 		zap.Stringer("block_range", s.blockRange),
 		zap.Bool("infinite_retry", s.infiniteRetry),
 		zap.Bool("final_blocks_only", s.finalBlocksOnly),
@@ -219,14 +231,29 @@ func (s *Sinker) Run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 	}
 
 	s.logger.Info("starting sinker", fields...)
+	s.lastHandledCursor = cursor
 	lastCursor, err := s.run(ctx, cursor, handler)
+
+	callCompletion := false
+	completionCursor := lastCursor
 	if err == nil {
 		s.logger.Info("substreams ended correctly, reached your stop block", zap.Stringer("last_block_seen", lastCursor.Block()))
+		callCompletion = true
+	} else if ctx.Err() == context.Canceled {
+		callCompletion = s.settleOnStop(ctx, handler)
+		// Not the cursor of the stream: it covers blocks the handler never got if some are left in the undo buffer
+		completionCursor = s.lastHandledCursor
+		s.logger.Info("substreams stopped before reaching your stop block",
+			zap.Stringer("last_block_seen", lastCursor.Block()),
+			zap.Stringer("last_block_handled", completionCursor.Block()),
+		)
+	}
 
+	if callCompletion {
 		if v, ok := handler.(SinkerCompletionHandler); ok {
 			s.logger.Info("substreams handler has completion callback defined, calling it")
 
-			if err := v.HandleBlockRangeCompletion(ctx, lastCursor); err != nil {
+			if err := v.HandleBlockRangeCompletion(ctx, completionCursor); err != nil {
 				s.Shutdown(fmt.Errorf("sinker completion handler error: %w", err))
 				return
 			}
@@ -243,6 +270,73 @@ func (s *Sinker) Run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 	s.Shutdown(shutdownErr)
 }
 
+// settleOnStop is called once the stream is stopped. It drains the undo buffer if configured to, then reports
+// whether the handler is at a block boundary, so that what it holds can be saved with [Sinker.lastHandledCursor].
+func (s *Sinker) settleOnStop(ctx context.Context, handler SinkerHandler) bool {
+	if !s.unhandledMessage && s.drainBufferOnStop && s.buffer != nil {
+		if err := s.drainBuffer(ctx, handler); err != nil {
+			s.logger.Warn("unable to drain undo buffer", zap.Error(err))
+		}
+	}
+
+	if s.unhandledMessage {
+		s.logger.Warn("stopped while a message was being handled, not calling completion callback", zap.Stringer("last_block_handled", s.lastHandledCursor.Block()))
+		return false
+	}
+
+	return true
+}
+
+// drainBuffer gives the blocks left in the undo buffer to the handler. The context of the stream is canceled by
+// then, so the handler gets its own.
+func (s *Sinker) drainBuffer(ctx context.Context, handler SinkerHandler) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoBufferDrainTimeout)
+	defer cancel()
+
+	blocks := s.buffer.Drain()
+	s.logger.Info("draining undo buffer", zap.Int("block_count", len(blocks)))
+
+	s.unhandledMessage = true
+	for _, block := range blocks {
+		// The stream goes past the stop block to confirm the last ones, see `adjustedEndBlock`
+		if s.blockRange != nil && s.blockRange.EndBlock() != nil && block.Clock.Number >= *s.blockRange.EndBlock() {
+			break
+		}
+
+		if err := s.handleBlockScopedData(ctx, block, handler); err != nil {
+			return err
+		}
+	}
+	s.unhandledMessage = false
+
+	return nil
+}
+
+// handleBlockScopedData gives a block that is out of the undo buffer, if there is one, to the handler.
+func (s *Sinker) handleBlockScopedData(ctx context.Context, data *pbsubstreamsrpc.BlockScopedData, handler SinkerHandler) error {
+	cursor, err := NewCursor(data.Cursor)
+	if err != nil {
+		return fmt.Errorf("invalid received cursor, 'bstream' library in here is probably not up to date: %w", err)
+	}
+
+	var isLive *bool
+	if s.livenessChecker != nil {
+		isLive = &blockNotLive
+		if s.livenessChecker.IsLive(data.Clock) {
+			isLive = &liveBlock
+		}
+	}
+
+	if err := handler.HandleBlockScopedData(ctx, data, isLive, cursor); err != nil {
+		return fmt.Errorf("handle BlockScopedData message at block %s: %w", blockToRef(data), err)
+	}
+
+	s.lastHandledCursor = cursor
+	return nil
+}
+
+// run streams until the stop block is reached, in which case it returns no error. It returns an error in all
+// other cases, including when ctx is canceled.
 func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler) (activeCursor *Cursor, err error) {
 	activeCursor = cursor
 
@@ -334,7 +428,7 @@ func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 
 			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
 				s.logger.Debug("substreams encountered an error but we are currently terminating, ignoring it", zap.Error(err))
-				return activeCursor, nil
+				return activeCursor, ctxErr
 			}
 
 			// Retryable or not, we increment the error counter in all those cases
@@ -350,7 +444,11 @@ func (s *Sinker) run(ctx context.Context, cursor *Cursor, handler SinkerHandler)
 				}
 
 				s.logger.Info("sleeping before re-connecting", zap.Duration("sleep", sleepFor))
-				time.Sleep(sleepFor)
+				select {
+				case <-time.After(sleepFor):
+				case <-ctx.Done():
+					return activeCursor, ctx.Err()
+				}
 			} else {
 				// Let's not wrap the error, it's not retryable to user will see directly his own error
 				return activeCursor, err
@@ -422,6 +520,7 @@ func (s *Sinker) doRequest(
 		}
 
 		receivedMessage = true
+		s.unhandledMessage = true
 		MessageSizeBytes.AddInt(proto.Size(resp))
 
 		switch r := resp.Message.(type) {
@@ -509,20 +608,8 @@ func (s *Sinker) doRequest(
 			}
 
 			for _, blockScopedData := range dataToProcess {
-				currentCursor, err := NewCursor(blockScopedData.Cursor)
-				if err != nil {
-					return activeCursor, receivedMessage, fmt.Errorf("invalid received cursor, 'bstream' library in here is probably not up to date: %w", err)
-				}
-
-				var isLive *bool
-				if s.livenessChecker != nil {
-					isLive = &blockNotLive
-					if s.livenessChecker.IsLive(blockScopedData.Clock) {
-						isLive = &liveBlock
-					}
-				}
-				if err := handler.HandleBlockScopedData(ctx, blockScopedData, isLive, currentCursor); err != nil {
-					return activeCursor, receivedMessage, fmt.Errorf("handle BlockScopedData message at block %s: %w", block, err)
+				if err := s.handleBlockScopedData(ctx, blockScopedData, handler); err != nil {
+					return activeCursor, receivedMessage, err
 				}
 			}
 
@@ -551,7 +638,15 @@ func (s *Sinker) doRequest(
 				if err := handler.HandleBlockUndoSignal(ctx, r.BlockUndoSignal, activeCursor); err != nil {
 					return activeCursor, receivedMessage, fmt.Errorf("handle BlockUndoSignal: %w", err)
 				}
+				s.lastHandledCursor = activeCursor
 			} else {
+				if s.buffer.lastEmittedBlock == nil && s.lastHandledCursor.Block().Num() > block.Num() {
+					s.logger.Warn("undo signal goes below a block handled by a previous run, the undo buffer cannot revert it",
+						zap.Stringer("last_valid_block", block),
+						zap.Stringer("last_block_handled", s.lastHandledCursor.Block()),
+					)
+				}
+
 				// In the case of dealing with an undo buffer, it's expected that a fork will never
 				// go beyong the first block in the buffer because if it does, `s.buffer.HandleBlockUndoSignal` here
 				// returns an error.
@@ -580,6 +675,8 @@ func (s *Sinker) doRequest(
 			s.logger.Info("received unknown type of message", zap.Reflect("message", r))
 			UnknownMessageCount.Inc()
 		}
+
+		s.unhandledMessage = false
 	}
 }
 
