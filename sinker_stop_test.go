@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -207,6 +208,69 @@ func TestSinker_StopDuringReconnectBackOff(t *testing.T) {
 	assert.Equal(t, []uint64{5}, run.handler.completions)
 }
 
+func TestSinker_HandlerEOFIsFatal(t *testing.T) {
+	run := startStopTest(t, stopTest{
+		messages: blocks(1, 5),
+		onBlock: func(_ context.Context, num uint64) error {
+			if num == 2 {
+				return fmt.Errorf("read payload: %w", io.EOF)
+			}
+			return nil
+		},
+	}, WithBlockDataBuffer(3))
+	run.wait()
+
+	assert.ErrorIs(t, run.sinker.AwaitRun(context.Background()), io.EOF)
+	assert.Equal(t, []uint64{1}, run.handler.blocks)
+	assert.Empty(t, run.handler.completions)
+}
+
+func TestSinker_RetriesHandlerEOF(t *testing.T) {
+	rejected := false
+	run := startStopTest(t, stopTest{
+		messages: blocks(1, 5),
+		end:      true,
+		reconnected: func(from uint64) []*pbsubstreamsrpc.Response {
+			return blocks(from+1, 5)
+		},
+		onBlock: func(_ context.Context, num uint64) error {
+			if num == 2 && !rejected {
+				rejected = true
+				return derr.NewRetryableError(io.EOF)
+			}
+			return nil
+		},
+	}, WithRetryBackOff(backoff.NewConstantBackOff(time.Millisecond)))
+	run.wait()
+
+	assert.NoError(t, run.sinker.AwaitRun(context.Background()))
+	assert.Equal(t, []uint64{1, 2, 3, 4, 5}, run.handler.blocks)
+	assert.Equal(t, []uint64{5}, run.handler.completions)
+}
+
+func TestSinker_CancelsRejectedStreamDuringBackOff(t *testing.T) {
+	streamClosed := make(chan struct{})
+	run := startStopTest(t, stopTest{
+		messages:     blocks(1, 1),
+		streamClosed: streamClosed,
+		onBlock: func(context.Context, uint64) error {
+			return derr.NewRetryableError(errors.New("try again"))
+		},
+	}, WithRetryBackOff(backoff.NewConstantBackOff(time.Hour)))
+
+	// The server must see the RPC end while Run is still waiting to retry.
+	select {
+	case <-streamClosed:
+	case <-run.done:
+		t.Fatal("sinker stopped instead of retrying")
+	case <-time.After(5 * time.Second):
+		t.Fatal("rejected stream remained open during backoff")
+	}
+	run.cancel()
+	run.wait()
+	assert.NoError(t, run.sinker.AwaitRun(context.Background()))
+}
+
 func TestSinker_RetriesABlockTheHandlerRejected(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -309,6 +373,8 @@ type stopTest struct {
 	// onBlock is called for each block given to the handler, which accepts it if it returns nil.
 	onBlock       func(ctx context.Context, num uint64) error
 	completionErr error
+	// streamClosed is closed when the server finishes the first request.
+	streamClosed chan struct{}
 }
 
 type stopTestRun struct {
@@ -395,7 +461,11 @@ type stopTestServer struct {
 
 func (s *stopTestServer) Blocks(request *pbsubstreamsrpc.Request, stream grpc.ServerStreamingServer[pbsubstreamsrpc.Response]) error {
 	messages := s.test.messages
-	if s.sessions.Add(1) > 1 && s.test.reconnected != nil {
+	session := s.sessions.Add(1)
+	if session == 1 && s.test.streamClosed != nil {
+		defer close(s.test.streamClosed)
+	}
+	if session > 1 && s.test.reconnected != nil {
 		messages = s.test.reconnected(MustNewCursor(request.StartCursor).Block().Num())
 	}
 
