@@ -27,6 +27,24 @@ func WithBlockDataBuffer(bufferSize int) Option {
 	}
 }
 
+// WithDrainUndoBufferOnStop hands the blocks still held in the undo buffer (see [WithBlockDataBuffer]) to the
+// handler when the sinker is stopped, i.e. when the context given to [Sinker.Run] is canceled. It has no effect
+// without an undo buffer, nor when the stream ends by itself at its stop block.
+//
+// The cursor given to [SinkerCompletionHandler] is then the one of the last block received. A Substreams server
+// saves its stores at about that block when the client disconnects, and only a request that resumes from that exact
+// block can reuse them. Without this option the cursor is behind by the size of the buffer, so it never matches.
+//
+// The drained blocks have not been confirmed by enough blocks. If one of them is forked out while the sinker is
+// down, the next run receives an undo signal for a block it did not emit itself: the undo buffer cannot revert it
+// and only logs a warning. [Sinker.AwaitRun] returns the error if the handler rejects a drained block, or if it takes
+// more than 10s to handle them. Use this only if your sink tolerates up to a buffer's worth of forked blocks in that case.
+func WithDrainUndoBufferOnStop() Option {
+	return func(s *Sinker) {
+		s.drainBufferOnStop = true
+	}
+}
+
 // WithInfiniteRetry remove the maximum retry limit of 15 (hard-coded right now)
 // which spans approximatively 5m so that retry is perform indefinitely without
 // never exiting the process.

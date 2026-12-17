@@ -360,3 +360,23 @@ func Test_BlockDataBuffer_Capacity(t *testing.T) {
 	require.Equal(t, 1, newBlockDataBuffer(1).Capacity())
 	require.Equal(t, 12, newBlockDataBuffer(12).Capacity())
 }
+
+func Test_BlockDataBuffer_Drain(t *testing.T) {
+	buffer := newBlockDataBuffer(3)
+	require.Empty(t, buffer.Drain())
+
+	for _, id := range []string{"1a", "2a", "3a", "4a"} {
+		_, err := buffer.HandleBlockScopedData(blockScopedData(id, 0))
+		require.NoError(t, err)
+	}
+
+	var drained []uint64
+	for _, block := range buffer.Drain() {
+		drained = append(drained, block.Clock.Number)
+	}
+	require.Equal(t, []uint64{2, 3, 4}, drained)
+	require.Empty(t, buffer.Drain())
+
+	require.NoError(t, buffer.HandleBlockUndoSignal(msgBlockUndoSignal("4a").blockUndoSignal))
+	require.ErrorContains(t, buffer.HandleBlockUndoSignal(msgBlockUndoSignal("3a").blockUndoSignal), "cannot undo down to last valid Block")
+}
