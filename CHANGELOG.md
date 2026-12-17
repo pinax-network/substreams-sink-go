@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * When the handler rejects a block or an undo signal with a retryable error, the stream now restarts right before it. It restarted after the last block received, so the handler never got what it had rejected.
 
+* An error from the handler that wraps `io.EOF` is now handled like any other error. It ended the run as if the stop block was reached, and the completion callback got a cursor past the blocks left in the undo buffer. A handler can no longer return `io.EOF` to end the run without an error.
+
+* A stream that is given up, after the handler rejected a message or on an idle timeout, is now canceled before the back off. The server saw it as open until the process ended.
+
 * Stopping the sinker while it waits before a re-connection does not wait for the end of the back off anymore.
 
 ## v0.5.2
